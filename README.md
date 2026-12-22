@@ -19,21 +19,39 @@ RakNetZip sits transparently between an unmodified RakNet 4.x client and server,
 
 ### Single-Route Mode
 
-```text
-[ Game Client ] --(UDP/RakNet)--> [ raknetzip client ]
-                                          |
-                          TCP_NODELAY + Streaming Zstd/Zlib
-                        (independent s2c/c2s sliding windows)
-                                          |
-[ Game Server ] <--(UDP/RakNet)-- [ raknetzip server ]
+```mermaid
+flowchart LR
+    C["Game Client"] <-->|"UDP / RakNet"| RC["raknetzip client"]
+    RC <==>|"TCP_NODELAY + Streaming Zstd / Zlib"| RS["raknetzip server"]
+    RS <-->|"UDP / RakNet"| S["Game Server"]
 ```
 
 ### Multi-Shard / Multi-Route Mode (Single Server TCP Port)
 
-```text
-                       ┌── udp 127.0.0.1:10999 ──┐                      ┌── udp 127.0.0.1:10999 (Shard 1)
-[ Game Client ] ───────┤── udp 127.0.0.1:11000 ──┼──[ raknetzip client ]══TCP :19999══[ raknetzip server ]──┼── udp 127.0.0.1:11000 (Shard 2)
-                       └── udp 127.0.0.1:11001 ──┘    (--auto-routes)   └────────────────── udp 127.0.0.1:11001 (Shard 3)
+```mermaid
+flowchart LR
+    C["Game Client"]
+
+    subgraph Local["Client Machine (--auto-routes)"]
+        RC["raknetzip client"]
+    end
+
+    subgraph Remote["Server Machine (Single TCP Port :19999)"]
+        RS["raknetzip server"]
+        S1["Shard 1 (UDP :10999)"]
+        S2["Shard 2 (UDP :11000)"]
+        S3["Shard 3 (UDP :11001)"]
+    end
+
+    C <-->|"UDP 127.0.0.1:10999"| RC
+    C <-->|"UDP 127.0.0.1:11000"| RC
+    C <-->|"UDP 127.0.0.1:11001"| RC
+
+    RC <==>|"TCP :19999 (Zstd / Zlib)"| RS
+
+    RS <-->|"route 10999"| S1
+    RS <-->|"route 11000"| S2
+    RS <-->|"route 11001"| S3
 ```
 
 - **Server GUID & LAN trailer preservation**: every route mirrors its upstream server's exact `server_guid` and optional LAN `UnconnectedPong` trailer, so LAN server browsers and upper-layer GUID checks work unmodified.

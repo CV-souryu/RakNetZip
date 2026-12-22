@@ -19,10 +19,30 @@ RakNetZip 透明架设在原版客户端与原版服务器之间：重组 RakNet
 
 ### 单端口 / 多层世界多路路由
 
-```text
-                       ┌── udp 127.0.0.1:10999 ──┐                      ┌── udp 127.0.0.1:10999 (分片 1)
-[ 原版游戏客户端 ] ─────┤── udp 127.0.0.1:11000 ──┼──[ raknetzip client ]══TCP :19999══[ raknetzip server ]──┼── udp 127.0.0.1:11000 (分片 2)
-                       └── udp 127.0.0.1:11001 ──┘    (--auto-routes)   └────────────────── udp 127.0.0.1:11001 (分片 3)
+```mermaid
+flowchart LR
+    C["原版游戏客户端"]
+
+    subgraph Local["玩家本机 (--auto-routes)"]
+        RC["raknetzip client"]
+    end
+
+    subgraph Remote["服务器侧 (仅开放 1 个 TCP 端口 :19999)"]
+        RS["raknetzip server"]
+        S1["分片 1 (UDP :10999)"]
+        S2["分片 2 (UDP :11000)"]
+        S3["分片 3 (UDP :11001)"]
+    end
+
+    C <-->|"UDP 127.0.0.1:10999"| RC
+    C <-->|"UDP 127.0.0.1:11000"| RC
+    C <-->|"UDP 127.0.0.1:11001"| RC
+
+    RC <==>|"TCP :19999 流式 Zstd / Zlib"| RS
+
+    RS <-->|"路由 10999"| S1
+    RS <-->|"路由 11000"| S2
+    RS <-->|"路由 11001"| S3
 ```
 
 ---

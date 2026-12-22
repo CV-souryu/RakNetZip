@@ -18,6 +18,6 @@ pub use raknet::reliability::{
 pub use raknet::session::{NetError, NetEvent, PeerId, RakNetServer, ServerConfig};
 pub use stream_codec::{CodecKind, StreamDecoder, StreamEncoder, MAX_UNCOMPRESSED_LEN};
 pub use tunnel::{
-    probe_tunnel, read_frame, reliability_to_u8, u8_to_reliability, write_frame, TunnelFrame,
-    TUNNEL_VERSION,
+    list_routes, probe_tunnel, read_frame, reliability_to_u8, u8_to_reliability, write_frame,
+    TunnelFrame, TUNNEL_VERSION,
 };

@@ -1,9 +1,9 @@
 //! `raknetzip` CLI:
-//!   raknetzip server --listen 0.0.0.0:19999 --upstream 127.0.0.1:11000 [--password PW] [--mtu 1200]
-//!   raknetzip client --listen 127.0.0.1:10999 --tunnel HOST:PORT [--codec zstd|zlib|none] [--level N] [--password PW] [--mtu 1200]
+//!   raknetzip server --listen 0.0.0.0:19999 (--upstream ADDR:PORT | --route [PORT=]ADDR:PORT ...) [--password PW]
+//!   raknetzip client --tunnel HOST:PORT (--listen ADDR:PORT [--route PORT] | --map [LOCAL=]ROUTE ... | --auto-routes) [--bind 127.0.0.1] [--codec zstd|zlib|none] [--level N] [--password PW] [--mtu 1200]
 //!   raknetzip bench-capture <packets.jsonl> [--codec zstd|zlib|none] [--level N]
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use raknetzip::{
-    decode_datagram, probe_tunnel, probe_upstream, read_frame, reliability_to_u8,
+    decode_datagram, list_routes, probe_tunnel, probe_upstream, read_frame, reliability_to_u8,
     u8_to_reliability, wait_connected, write_frame, ClientEvent, CodecKind, Datagram,
     FragmentReassembler, NetEvent, PeerId, RakNetClient, RakNetServer, Reliability, ServerConfig,
     StreamDecoder, StreamEncoder, TunnelFrame, UpstreamProbe, MAXIMUM_MTU_SIZE, TUNNEL_VERSION,
@@ -54,8 +54,11 @@ unsafe extern "system" {
 
 fn usage() -> &'static str {
     "Usage:
-  raknetzip server --listen ADDR:PORT --upstream ADDR:PORT [--password PW] [--mtu 1200]
-  raknetzip client --listen ADDR:PORT --tunnel HOST:PORT [--codec zstd|zlib|none] [--level N] [--password PW] [--mtu 1200]
+  raknetzip server --listen ADDR:PORT --upstream ADDR:PORT [--password PW]
+  raknetzip server --listen ADDR:PORT --route [PORT=]ADDR:PORT [--route ...] [--password PW]
+  raknetzip client --listen ADDR:PORT --tunnel HOST:PORT [--route PORT] [--codec zstd|zlib|none] [--level N] [--password PW] [--mtu 1200]
+  raknetzip client --tunnel HOST:PORT --auto-routes [--bind 127.0.0.1] [--codec zstd|zlib|none] [--level N] [--password PW] [--mtu 1200]
+  raknetzip client --tunnel HOST:PORT --map [LOCAL=]ROUTE [--map ...] [--bind 127.0.0.1] [--codec zstd|zlib|none] [--level N] [--password PW] [--mtu 1200]
   raknetzip bench-capture <packets.jsonl> [--codec zstd|zlib|none] [--level N]"
 }
 
@@ -71,6 +74,27 @@ fn parse_flag_value(args: &[String], name: &str) -> Result<Option<String>, Strin
         i += 1;
     }
     Ok(None)
+}
+
+fn parse_flag_values(args: &[String], name: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == name {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| format!("{name} requires a value"))?;
+            out.push(val.clone());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn has_flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
 }
 
 fn parse_mtu(args: &[String]) -> Result<u16, String> {
@@ -96,33 +120,157 @@ fn parse_codec_and_level(args: &[String]) -> Result<(CodecKind, i8), String> {
     Ok((codec, level))
 }
 
+fn parse_route_spec(spec: &str) -> Result<(u16, SocketAddr), String> {
+    if let Some((left, right)) = spec.split_once('=') {
+        let route: u16 = left
+            .parse()
+            .map_err(|e| format!("invalid route port '{left}' in --route '{spec}': {e}"))?;
+        if route == 0 {
+            return Err("route port must be non-zero".to_string());
+        }
+        let addr: SocketAddr = right
+            .parse()
+            .map_err(|e| format!("invalid upstream addr '{right}' in --route '{spec}': {e}"))?;
+        Ok((route, addr))
+    } else {
+        let addr: SocketAddr = spec
+            .parse()
+            .map_err(|e| format!("invalid upstream addr '{spec}' in --route: {e}"))?;
+        if addr.port() == 0 {
+            return Err("upstream port must be non-zero".to_string());
+        }
+        Ok((addr.port(), addr))
+    }
+}
+
+fn parse_map_spec(spec: &str, default_bind: &str) -> Result<(String, u16), String> {
+    if let Some((left, right)) = spec.split_once('=') {
+        let route: u16 = right
+            .parse()
+            .map_err(|e| format!("invalid remote route '{right}' in --map '{spec}': {e}"))?;
+        let local_addr = if left.contains(':') {
+            left.to_string()
+        } else {
+            let local_port: u16 = left
+                .parse()
+                .map_err(|e| format!("invalid local port '{left}' in --map '{spec}': {e}"))?;
+            format!("{default_bind}:{local_port}")
+        };
+        Ok((local_addr, route))
+    } else {
+        let port: u16 = spec
+            .parse()
+            .map_err(|e| format!("invalid port '{spec}' in --map (expected PORT or LOCAL=ROUTE): {e}"))?;
+        Ok((format!("{default_bind}:{port}"), port))
+    }
+}
+
+struct ServerRoutes {
+    routes: BTreeMap<u16, SocketAddr>,
+    default_route: u16,
+    cached_probes: Mutex<HashMap<u16, (Instant, UpstreamProbe)>>,
+}
+
+impl ServerRoutes {
+    fn resolve(&self, requested: u16) -> Option<(u16, SocketAddr)> {
+        let key = if requested == 0 {
+            self.default_route
+        } else {
+            requested
+        };
+        self.routes.get(&key).copied().map(|addr| (key, addr))
+    }
+
+    fn route_ids(&self) -> Vec<u16> {
+        self.routes.keys().copied().collect()
+    }
+
+    fn probe_route(&self, requested: u16) -> io::Result<(u16, UpstreamProbe)> {
+        let Some((route, upstream)) = self.resolve(requested) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("unknown route {requested}"),
+            ));
+        };
+        let cached = {
+            let g = self.cached_probes.lock().unwrap();
+            g.get(&route).cloned()
+        };
+        let need_refresh = cached
+            .as_ref()
+            .is_none_or(|(ts, _)| ts.elapsed() >= Duration::from_secs(2));
+        if need_refresh {
+            match probe_upstream(upstream, Duration::from_millis(800)) {
+                Ok(p) => {
+                    let mut g = self.cached_probes.lock().unwrap();
+                    g.insert(route, (Instant::now(), p.clone()));
+                    Ok((route, p))
+                }
+                Err(e) => match cached {
+                    Some((_, p)) => Ok((route, p)),
+                    None => Err(e),
+                },
+            }
+        } else {
+            Ok((route, cached.unwrap().1))
+        }
+    }
+}
+
 fn run_server(args: &[String]) -> Result<(), String> {
     let listen_s =
         parse_flag_value(args, "--listen")?.unwrap_or_else(|| "0.0.0.0:19999".to_string());
-    let upstream_s =
-        parse_flag_value(args, "--upstream")?.unwrap_or_else(|| "127.0.0.1:11000".to_string());
     let default_password = parse_flag_value(args, "--password")?.unwrap_or_default();
     let _mtu = parse_mtu(args)?;
 
-    let upstream: SocketAddr = upstream_s
-        .parse()
-        .map_err(|e| format!("invalid --upstream {upstream_s}: {e}"))?;
+    let route_specs = parse_flag_values(args, "--route")?;
+    let mut routes = BTreeMap::new();
+    let mut default_route: Option<u16> = None;
+
+    if let Some(upstream_s) = parse_flag_value(args, "--upstream")? {
+        let upstream: SocketAddr = upstream_s
+            .parse()
+            .map_err(|e| format!("invalid --upstream {upstream_s}: {e}"))?;
+        let r = upstream.port();
+        routes.insert(r, upstream);
+        default_route = Some(r);
+    }
+    for spec in &route_specs {
+        let (r, addr) = parse_route_spec(spec)?;
+        if default_route.is_none() {
+            default_route = Some(r);
+        }
+        routes.insert(r, addr);
+    }
+    if routes.is_empty() {
+        let fallback: SocketAddr = "127.0.0.1:11000".parse().unwrap();
+        routes.insert(fallback.port(), fallback);
+        default_route = Some(fallback.port());
+    }
+    let default_route = default_route.unwrap();
+
     let listener = TcpListener::bind(&listen_s)
         .map_err(|e| format!("failed to bind {listen_s}: {e}"))?;
 
-    println!("raknetzip server: listening on tcp://{listen_s} -> upstream udp://{upstream}");
+    let table = Arc::new(ServerRoutes {
+        routes,
+        default_route,
+        cached_probes: Mutex::new(HashMap::new()),
+    });
 
-    let cached_probe: Arc<Mutex<(Instant, Option<UpstreamProbe>)>> =
-        Arc::new(Mutex::new((Instant::now() - Duration::from_secs(10), None)));
-
-    if let Ok(p) = probe_upstream(upstream, Duration::from_millis(500)) {
-        println!(
-            "raknetzip server: probed upstream server_guid=0x{:016x} trailer={}B",
-            p.server_guid,
-            p.pong_trailer.len()
-        );
-        let mut g = cached_probe.lock().unwrap();
-        *g = (Instant::now(), Some(p));
+    println!(
+        "raknetzip server: listening on tcp://{listen_s} ({} route(s), default={default_route})",
+        table.routes.len()
+    );
+    for (&route, &upstream) in &table.routes {
+        match table.probe_route(route) {
+            Ok((_, p)) => println!(
+                "  route {route} -> udp://{upstream} (server_guid=0x{:016x} trailer={}B)",
+                p.server_guid,
+                p.pong_trailer.len()
+            ),
+            Err(_) => println!("  route {route} -> udp://{upstream} (upstream offline, will probe on demand)"),
+        }
     }
 
     for incoming in listener.incoming() {
@@ -134,10 +282,10 @@ fn run_server(args: &[String]) -> Result<(), String> {
             }
         };
         let peer_addr = stream.peer_addr().ok();
-        let cached_probe = Arc::clone(&cached_probe);
+        let table = Arc::clone(&table);
         let default_pw = default_password.as_bytes().to_vec();
         thread::spawn(move || {
-            if let Err(e) = handle_server_conn(stream, upstream, &cached_probe, &default_pw) {
+            if let Err(e) = handle_server_conn(stream, &table, &default_pw) {
                 eprintln!("session {peer_addr:?} ended: {e}");
             }
         });
@@ -147,56 +295,39 @@ fn run_server(args: &[String]) -> Result<(), String> {
 
 fn handle_server_conn(
     mut stream: TcpStream,
-    upstream: SocketAddr,
-    cached_probe: &Arc<Mutex<(Instant, Option<UpstreamProbe>)>>,
+    table: &Arc<ServerRoutes>,
     default_pw: &[u8],
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let first = read_frame(&mut stream)?;
     match first {
-        TunnelFrame::ProbeReq => {
-            let need_refresh = {
-                let g = cached_probe.lock().unwrap();
-                g.1.is_none() || g.0.elapsed() >= Duration::from_secs(2)
-            };
-            let probe = if need_refresh {
-                match probe_upstream(upstream, Duration::from_millis(800)) {
-                    Ok(p) => {
-                        let mut g = cached_probe.lock().unwrap();
-                        *g = (Instant::now(), Some(p.clone()));
-                        Ok(p)
-                    }
-                    Err(e) => {
-                        let g = cached_probe.lock().unwrap();
-                        g.1.clone().ok_or(e)
-                    }
-                }
-            } else {
-                let g = cached_probe.lock().unwrap();
-                g.1.clone()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no probe"))
-            };
-            match probe {
-                Ok(p) => write_frame(
-                    &mut stream,
-                    &TunnelFrame::ProbeResp {
-                        server_guid: p.server_guid,
-                        pong_trailer: p.pong_trailer,
-                    },
-                ),
-                Err(e) => write_frame(
-                    &mut stream,
-                    &TunnelFrame::HelloErr {
-                        reason: e.to_string(),
-                    },
-                ),
-            }
-        }
+        TunnelFrame::ListRoutesReq => write_frame(
+            &mut stream,
+            &TunnelFrame::ListRoutesResp {
+                routes: table.route_ids(),
+            },
+        ),
+        TunnelFrame::ProbeReq { route } => match table.probe_route(route) {
+            Ok((_, p)) => write_frame(
+                &mut stream,
+                &TunnelFrame::ProbeResp {
+                    server_guid: p.server_guid,
+                    pong_trailer: p.pong_trailer,
+                },
+            ),
+            Err(e) => write_frame(
+                &mut stream,
+                &TunnelFrame::HelloErr {
+                    reason: e.to_string(),
+                },
+            ),
+        },
         TunnelFrame::HelloReq {
             version,
             codec: codec_id,
             level,
+            route,
             client_guid,
             password,
         } => {
@@ -211,6 +342,11 @@ fn handle_server_conn(
                 let reason = format!("unsupported codec id {codec_id}");
                 let _ = write_frame(&mut stream, &TunnelFrame::HelloErr { reason: reason.clone() });
                 return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+            };
+            let Some((resolved_route, upstream)) = table.resolve(route) else {
+                let reason = format!("unknown route {route}");
+                let _ = write_frame(&mut stream, &TunnelFrame::HelloErr { reason: reason.clone() });
+                return Err(io::Error::new(io::ErrorKind::NotFound, reason));
             };
 
             let pw = if password.is_empty() {
@@ -252,7 +388,7 @@ fn handle_server_conn(
                 },
             )?;
             println!(
-                "raknetzip server: connected client_guid=0x{client_guid:016x} server_guid=0x{server_guid:016x} codec={} level={level}",
+                "raknetzip server [route={resolved_route}]: connected client_guid=0x{client_guid:016x} server_guid=0x{server_guid:016x} codec={} level={level}",
                 codec.as_str()
             );
 
@@ -340,7 +476,9 @@ fn handle_server_conn(
                             }
                         }
                         ClientEvent::Disconnected { reason } => {
-                            println!("raknetzip server: upstream disconnected ({reason})");
+                            println!(
+                                "raknetzip server [route={resolved_route}]: upstream disconnected ({reason})"
+                            );
                             let _ = write_frame(&mut stream, &TunnelFrame::Disconnect);
                             alive = false;
                             break;
@@ -354,7 +492,7 @@ fn handle_server_conn(
                         let secs = last_stat.elapsed().as_secs_f64();
                         let save = (1.0 - wire_bytes as f64 / raw_bytes as f64) * 100.0;
                         println!(
-                            "raknetzip server stats: raw={:.1}KB/s tunnel={:.1}KB/s save={save:.1}% frames={frames_s2c}",
+                            "raknetzip server stats [route={resolved_route}]: raw={:.1}KB/s tunnel={:.1}KB/s save={save:.1}% frames={frames_s2c}",
                             raw_bytes as f64 / 1024.0 / secs,
                             wire_bytes as f64 / 1024.0 / secs,
                         );
@@ -399,36 +537,132 @@ struct ClientPeerBridge {
     paced_waits: u64,
 }
 
+#[derive(Clone)]
+struct ClientRouteConfig {
+    listen_addr: String,
+    tunnel_addr: String,
+    route: u16,
+    password: Vec<u8>,
+    mtu: u16,
+    codec: CodecKind,
+    level: i8,
+}
+
 fn run_client(args: &[String]) -> Result<(), String> {
     let _timer_guard = HighResTimerGuard::acquire();
-    let listen_s =
-        parse_flag_value(args, "--listen")?.unwrap_or_else(|| "127.0.0.1:10999".to_string());
     let tunnel_addr =
         parse_flag_value(args, "--tunnel")?.ok_or("--tunnel HOST:PORT is required")?;
+    let bind_ip = parse_flag_value(args, "--bind")?.unwrap_or_else(|| "127.0.0.1".to_string());
     let password = parse_flag_value(args, "--password")?
         .unwrap_or_default()
         .into_bytes();
     let mtu = parse_mtu(args)?;
     let (codec, level) = parse_codec_and_level(args)?;
 
-    let (server_guid, pong_trailer) = probe_tunnel(&tunnel_addr, Duration::from_secs(5))
-        .map_err(|e| format!("failed to probe tunnel {tunnel_addr}: {e}"))?;
+    let auto_routes = has_flag(args, "--auto-routes");
+    let map_specs = parse_flag_values(args, "--map")?;
+
+    let mut targets: Vec<(String, u16)> = Vec::new();
+    if auto_routes {
+        let routes = list_routes(&tunnel_addr, Duration::from_secs(5))
+            .map_err(|e| format!("failed to query routes from {tunnel_addr}: {e}"))?;
+        if routes.is_empty() {
+            return Err(format!("server {tunnel_addr} reported zero routes"));
+        }
+        println!(
+            "raknetzip client: discovered {} route(s) from {tunnel_addr}: {:?}",
+            routes.len(),
+            routes
+        );
+        for r in routes {
+            targets.push((format!("{bind_ip}:{r}"), r));
+        }
+    } else if !map_specs.is_empty() {
+        for spec in &map_specs {
+            targets.push(parse_map_spec(spec, &bind_ip)?);
+        }
+    } else {
+        let listen_s = parse_flag_value(args, "--listen")?
+            .unwrap_or_else(|| format!("{bind_ip}:10999"));
+        let route = match parse_flag_value(args, "--route")? {
+            Some(s) => s
+                .parse::<u16>()
+                .map_err(|e| format!("invalid --route '{s}': {e}"))?,
+            None => 0,
+        };
+        targets.push((listen_s, route));
+    }
+
+    if targets.len() == 1 {
+        let (listen_addr, route) = targets.pop().unwrap();
+        return run_client_route_worker(ClientRouteConfig {
+            listen_addr,
+            tunnel_addr,
+            route,
+            password,
+            mtu,
+            codec,
+            level,
+        });
+    }
+
+    let mut handles = Vec::with_capacity(targets.len());
+    for (listen_addr, route) in targets {
+        let cfg = ClientRouteConfig {
+            listen_addr,
+            tunnel_addr: tunnel_addr.clone(),
+            route,
+            password: password.clone(),
+            mtu,
+            codec,
+            level,
+        };
+        handles.push(thread::spawn(move || {
+            if let Err(e) = run_client_route_worker(cfg) {
+                eprintln!("raknetzip client worker error: {e}");
+            }
+        }));
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    Ok(())
+}
+
+fn run_client_route_worker(cfg: ClientRouteConfig) -> Result<(), String> {
+    let route_label = if cfg.route == 0 {
+        "default".to_string()
+    } else {
+        cfg.route.to_string()
+    };
+    let (server_guid, pong_trailer) =
+        probe_tunnel(&cfg.tunnel_addr, cfg.route, Duration::from_secs(5)).map_err(|e| {
+            format!(
+                "failed to probe tunnel {} (route={route_label}): {e}",
+                cfg.tunnel_addr
+            )
+        })?;
     println!(
-        "raknetzip client: probed {tunnel_addr} server_guid=0x{server_guid:016x} trailer={}B codec={} level={level}",
+        "raknetzip client [route={route_label}]: probed {} server_guid=0x{server_guid:016x} trailer={}B codec={} level={}",
+        cfg.tunnel_addr,
         pong_trailer.len(),
-        codec.as_str()
+        cfg.codec.as_str(),
+        cfg.level
     );
 
     let mut config = ServerConfig::default();
     config.server_guid = server_guid;
     config.pong_trailer = pong_trailer;
     config.max_connections = 8;
-    config.mtu = mtu;
+    config.mtu = cfg.mtu;
     config.retransmit_after = 120;
 
-    let mut server =
-        RakNetServer::bind(&listen_s, config).map_err(|e| format!("bind {listen_s}: {e}"))?;
-    println!("raknetzip client: listening on udp://{listen_s}");
+    let mut server = RakNetServer::bind(&cfg.listen_addr, config)
+        .map_err(|e| format!("bind {}: {e}", cfg.listen_addr))?;
+    println!(
+        "raknetzip client [route={route_label}]: listening on udp://{}",
+        cfg.listen_addr
+    );
 
     let start = Instant::now();
     let mut bridges: HashMap<PeerId, ClientPeerBridge> = HashMap::new();
@@ -451,19 +685,30 @@ fn run_client(args: &[String]) -> Result<(), String> {
             had_activity = true;
             match ev {
                 NetEvent::PeerConnected { peer_id } => {
-                    println!("raknetzip client: peer connected {peer_id}");
-                    match open_client_bridge(&tunnel_addr, peer_id.0, &password, codec, level) {
+                    println!("raknetzip client [route={route_label}]: peer connected {peer_id}");
+                    match open_client_bridge(
+                        &cfg.tunnel_addr,
+                        cfg.route,
+                        peer_id.0,
+                        &cfg.password,
+                        cfg.codec,
+                        cfg.level,
+                    ) {
                         Ok(bridge) => {
                             bridges.insert(peer_id, bridge);
                         }
                         Err(e) => {
-                            eprintln!("raknetzip client: failed to open tunnel for {peer_id}: {e}");
+                            eprintln!(
+                                "raknetzip client [route={route_label}]: failed to open tunnel for {peer_id}: {e}"
+                            );
                             server.disconnect_peer(peer_id);
                         }
                     }
                 }
                 NetEvent::PeerDisconnected { peer_id } => {
-                    println!("raknetzip client: peer disconnected {peer_id}");
+                    println!(
+                        "raknetzip client [route={route_label}]: peer disconnected {peer_id}"
+                    );
                     if let Some(b) = bridges.remove(&peer_id) {
                         let _ = b.tx_out.send(TunnelFrame::Disconnect);
                     }
@@ -485,7 +730,9 @@ fn run_client(args: &[String]) -> Result<(), String> {
                                 });
                             }
                             Err(e) => {
-                                eprintln!("raknetzip client: c2s encode error: {e}");
+                                eprintln!(
+                                    "raknetzip client [route={route_label}]: c2s encode error: {e}"
+                                );
                                 server.disconnect_peer(peer_id);
                             }
                         }
@@ -526,7 +773,9 @@ fn run_client(args: &[String]) -> Result<(), String> {
                                     .push_back((u8_to_reliability(reliability), channel, raw));
                             }
                             Err(e) => {
-                                eprintln!("raknetzip client: decode error: {e}");
+                                eprintln!(
+                                    "raknetzip client [route={route_label}]: decode error: {e}"
+                                );
                                 to_disconnect.push(peer_id);
                                 break;
                             }
@@ -564,7 +813,9 @@ fn run_client(args: &[String]) -> Result<(), String> {
         }
 
         if bridges.is_empty() && last_probe.elapsed() >= Duration::from_secs(5) {
-            if let Ok((_guid, trailer)) = probe_tunnel(&tunnel_addr, Duration::from_millis(800)) {
+            if let Ok((_guid, trailer)) =
+                probe_tunnel(&cfg.tunnel_addr, cfg.route, Duration::from_millis(800))
+            {
                 server.set_pong_trailer(trailer);
             }
             last_probe = Instant::now();
@@ -592,7 +843,7 @@ fn run_client(args: &[String]) -> Result<(), String> {
                         0.0
                     };
                     println!(
-                        "raknetzip client stats ({peer_id}): tunnel={:.1}KB/s raw={:.1}KB/s save={save:.1}% frames={} dt_ms(p50={dt_p50:.1} p95={dt_p95:.1} max={dt_max:.1}) dec_avg={dec_avg:.2}ms paced={}",
+                        "raknetzip client stats [route={route_label}] ({peer_id}): tunnel={:.1}KB/s raw={:.1}KB/s save={save:.1}% frames={} dt_ms(p50={dt_p50:.1} p95={dt_p95:.1} max={dt_max:.1}) dec_avg={dec_avg:.2}ms paced={}",
                         b.tunnel_bytes as f64 / 1024.0 / secs,
                         b.raw_bytes as f64 / 1024.0 / secs,
                         b.frames_s2c,
@@ -624,6 +875,7 @@ fn run_client(args: &[String]) -> Result<(), String> {
 
 fn open_client_bridge(
     tunnel_addr: &str,
+    route: u16,
     client_guid: u64,
     password: &[u8],
     codec: CodecKind,
@@ -638,6 +890,7 @@ fn open_client_bridge(
             version: TUNNEL_VERSION,
             codec: codec as u8,
             level,
+            route,
             client_guid,
             password: password.to_vec(),
         },
